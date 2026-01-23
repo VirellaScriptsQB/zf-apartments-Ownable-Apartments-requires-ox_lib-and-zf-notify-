@@ -1,31 +1,6 @@
 ---@diagnostic disable: undefined-global
 local ox_inventory = exports.ox_inventory
 
---[[
-
-DB NOTE (IMPORTANT)
--------------------
-To allow "everyone can buy the same apartment template", you MUST change your DB uniqueness.
-
-Recommended schema:
-
-CREATE TABLE IF NOT EXISTS `zf_apartments` (
-  `id` INT NOT NULL AUTO_INCREMENT,
-  `citizenid` VARCHAR(50) NOT NULL,
-  `license`   VARCHAR(80) NOT NULL,
-  `apartment_id` INT NOT NULL,
-  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (`id`),
-  UNIQUE KEY `uniq_owner_apt` (`citizenid`, `apartment_id`),
-  KEY `idx_apt` (`apartment_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
-If you already have the table:
-- Remove any UNIQUE on apartment_id (if you made one)
-- Add UNIQUE (citizenid, apartment_id)
-
-]]
-
 -- citizenid -> { [apartmentId] = { license = string } }
 local ownedByCitizen = {}
 
@@ -38,6 +13,10 @@ local bucketState = {}
 
 -- targetSrc -> { ownerSrc = number, apartmentId = number, expiresAt = number }
 local inviteByTarget = {}
+
+-- NEW: prevent "requestData before ownership loaded" on restart
+local ownershipLoaded = false
+local ownershipLoading = false
 
 local function dprint(...)
     if not Config or not Config.Debug then return end
@@ -90,28 +69,65 @@ local function getOwnerLicense(citizenid, apartmentId)
     return t and t[apartmentId] and t[apartmentId].license or nil
 end
 
+-- ============================================================
+-- FIXED: Ownership load is now awaited / gated
+-- ============================================================
 local function loadOwnershipAll()
+    if ownershipLoaded or ownershipLoading then return end
     if not ensureMySQL() then return end
-    MySQL.query('SELECT citizenid, license, apartment_id FROM zf_apartments', {}, function(result)
-        ownedByCitizen = {}
-        if type(result) == 'table' then
-            for i = 1, #result do
-                local row = result[i]
-                local cid = row.citizenid
-                local aptId = tonumber(row.apartment_id)
-                if cid and aptId then
-                    ownedByCitizen[cid] = ownedByCitizen[cid] or {}
-                    ownedByCitizen[cid][aptId] = { license = row.license }
-                end
+
+    ownershipLoading = true
+    ownedByCitizen = {}
+
+    local ok, result = pcall(function()
+        return MySQL.query.await('SELECT citizenid, license, apartment_id FROM zf_apartments', {})
+    end)
+
+    if ok and type(result) == 'table' then
+        for i = 1, #result do
+            local row = result[i]
+            local cid = row.citizenid
+            local aptId = tonumber(row.apartment_id)
+            if cid and aptId then
+                ownedByCitizen[cid] = ownedByCitizen[cid] or {}
+                ownedByCitizen[cid][aptId] = { license = row.license }
             end
         end
-        dprint('Loaded ownership rows:', type(result) == 'table' and #result or 0)
-    end)
+        dprint('Loaded ownership rows:', #result)
+    else
+        print('[zf-apartments] ERROR: failed to load ownership from DB.')
+    end
+
+    ownershipLoaded = true
+    ownershipLoading = false
+end
+
+local function ensureOwnershipLoaded()
+    if ownershipLoaded then return end
+    if not ownershipLoading then
+        loadOwnershipAll()
+        return
+    end
+
+    -- wait for the in-progress load
+    local timeoutAt = GetGameTimer() + 8000
+    while ownershipLoading and GetGameTimer() < timeoutAt do
+        Wait(50)
+    end
+
+    -- if still not loaded, try again once
+    if not ownershipLoaded and not ownershipLoading then
+        loadOwnershipAll()
+    end
 end
 
 AddEventHandler('onResourceStart', function(res)
     if res ~= GetCurrentResourceName() then return end
-    loadOwnershipAll()
+    ownershipLoaded = false
+    ownershipLoading = false
+    CreateThread(function()
+        loadOwnershipAll()
+    end)
 end)
 
 -- ------------------------------------------------------------
@@ -125,7 +141,6 @@ local function getOwnerBucket(src, apartmentId)
     if instancesEnabled() and Config.Instances.bucketMode == 'per_player' then
         return (Config.Instances.bucketBase or 700000) + src
     end
-    -- fallback / legacy-ish
     return apartmentId * 1000 + src
 end
 
@@ -137,12 +152,10 @@ local function cleanupSession(src)
     local sess = sessionBySrc[src]
     if not sess then return end
 
-    -- remove from bucket state
     local b = sess.bucket
     local bState = b and bucketState[b] or nil
     if bState then
         if bState.ownerSrc == src then
-            -- owner leaving: clear guest sessions (don't force teleport; client can handle if they trigger leave)
             bucketState[b] = nil
         else
             if bState.guests and bState.guests[src] then
@@ -177,8 +190,6 @@ local function buildClientData(src)
             label = apt.label,
             price = apt.price,
             entrance = apt.entrance,
-
-            -- In template mode "owned" should mean "owned by ME" for UI purposes.
             owned = ownedByMe,
             ownedByMe = ownedByMe,
         }
@@ -189,6 +200,10 @@ end
 
 RegisterNetEvent('zf-apartments:requestData', function()
     local src = source
+
+    -- IMPORTANT FIX: wait until ownership cache is loaded after restarts
+    ensureOwnershipLoaded()
+
     TriggerClientEvent('zf-apartments:setData', src, buildClientData(src))
 end)
 
@@ -199,6 +214,8 @@ RegisterNetEvent('zf-apartments:buy', function(apartmentId)
     local src = source
     apartmentId = tonumber(apartmentId)
     if not apartmentId then return end
+
+    ensureOwnershipLoaded()
 
     local apt = getApartment(apartmentId)
     if not apt then
@@ -243,14 +260,18 @@ RegisterNetEvent('zf-apartments:buy', function(apartmentId)
         return
     end
 
-    -- Unique key should be (citizenid, apartment_id)
     MySQL.insert('INSERT INTO zf_apartments (citizenid, license, apartment_id) VALUES (?, ?, ?)', {
         citizenid, license, apartmentId
     }, function(insertId)
         if not insertId or insertId == 0 then
             Player.Functions.AddMoney(Config.PayAccount, price, 'apartment-refund')
             notify(src, 'Purchase failed (DB). Refunded.', 'error')
+
+            -- reload cache so UI is correct
+            ownershipLoaded = false
+            ownershipLoading = false
             loadOwnershipAll()
+
             TriggerClientEvent('zf-apartments:refresh', src)
             return
         end
@@ -275,7 +296,6 @@ local function canUseInvite(src, apartmentId)
         return false
     end
     if not inv.ownerSrc or GetPlayerPing(inv.ownerSrc) == 0 then
-        -- owner offline
         inviteByTarget[src] = nil
         return false
     end
@@ -287,13 +307,14 @@ RegisterNetEvent('zf-apartments:enter', function(apartmentId)
     apartmentId = tonumber(apartmentId)
     if not apartmentId then return end
 
+    ensureOwnershipLoaded()
+
     local apt = getApartment(apartmentId)
     if not apt then return end
 
     local citizenid = select(1, getIds(src))
     local isOwner = citizenid and playerOwns(citizenid, apartmentId) or false
 
-    -- invited guest path
     if not isOwner then
         if not canUseInvite(src, apartmentId) then
             notify(src, 'You do not own this apartment.', 'error')
@@ -304,7 +325,6 @@ RegisterNetEvent('zf-apartments:enter', function(apartmentId)
         local ownerSrc = inv.ownerSrc
         local ownerBucket = getOwnerBucket(ownerSrc, apartmentId)
 
-        -- enforce guest limit
         local maxGuests = (Config.Management and Config.Management.maxGuestsInside) or 3
         bucketState[ownerBucket] = bucketState[ownerBucket] or { ownerSrc = ownerSrc, apartmentId = apartmentId, guests = {}, guestCount = 0 }
 
@@ -313,7 +333,6 @@ RegisterNetEvent('zf-apartments:enter', function(apartmentId)
             return
         end
 
-        -- put guest into owner's bucket and spawn them in
         cleanupSession(src)
 
         setBucket(src, ownerBucket)
@@ -327,7 +346,6 @@ RegisterNetEvent('zf-apartments:enter', function(apartmentId)
         return
     end
 
-    -- owner path (private instance)
     cleanupSession(src)
 
     local bucket = getOwnerBucket(src, apartmentId)
@@ -365,6 +383,8 @@ RegisterNetEvent('zf-apartments:openStash', function(apartmentId)
     local src = source
     apartmentId = tonumber(apartmentId)
     if not apartmentId then return end
+
+    ensureOwnershipLoaded()
 
     local apt = getApartment(apartmentId)
     if not apt then return end
@@ -407,6 +427,8 @@ RegisterNetEvent('zf-apartments:invite', function(apartmentId, targetId)
         return
     end
 
+    ensureOwnershipLoaded()
+
     local apt = getApartment(apartmentId)
     if not apt then
         notify(src, 'Invalid apartment.', 'error')
@@ -424,7 +446,6 @@ RegisterNetEvent('zf-apartments:invite', function(apartmentId, targetId)
         return
     end
 
-    -- guest limit check (based on owner bucket)
     local ownerBucket = getOwnerBucket(src, apartmentId)
     local maxGuests = (Config.Management and Config.Management.maxGuestsInside) or 3
     bucketState[ownerBucket] = bucketState[ownerBucket] or { ownerSrc = src, apartmentId = apartmentId, guests = {}, guestCount = 0 }
@@ -444,15 +465,10 @@ RegisterNetEvent('zf-apartments:invite', function(apartmentId, targetId)
     notify(src, 'Invite sent.', 'success')
     notify(targetId, ('You were invited to %s. Enter it to join (expires in %ds).'):format(apt.label, duration), 'info')
 
-    -- OPTIONAL convenience: instantly bring them in (most servers want this).
-    -- If you prefer "they must click enter", comment this out.
     TriggerEvent('zf-apartments:_forceGuestEnter', targetId, apartmentId)
 end)
 
--- internal helper event to move guest in immediately
 RegisterNetEvent('zf-apartments:_forceGuestEnter', function(targetId, apartmentId)
-    -- This runs server-side only; not exposed to clients unless they know the name.
-    -- We still guard it with invite validation below.
     local src = tonumber(targetId)
     apartmentId = tonumber(apartmentId)
     if not src or not apartmentId then return end
@@ -494,6 +510,8 @@ RegisterNetEvent('zf-apartments:sell', function(apartmentId)
         return
     end
 
+    ensureOwnershipLoaded()
+
     local apt = getApartment(apartmentId)
     if not apt then
         notify(src, 'Invalid apartment.', 'error')
@@ -522,17 +540,19 @@ RegisterNetEvent('zf-apartments:sell', function(apartmentId)
     }, function(affected)
         if not affected or affected < 1 then
             notify(src, 'Sell failed (DB).', 'error')
+
+            ownershipLoaded = false
+            ownershipLoading = false
             loadOwnershipAll()
+
             TriggerClientEvent('zf-apartments:refresh', src)
             return
         end
 
-        -- update cache
         if ownedByCitizen[citizenid] then
             ownedByCitizen[citizenid][apartmentId] = nil
         end
 
-        -- refund
         local price = tonumber(apt.price) or 0
         local refund = 0
         if Config.Management.refundMode == 'fixed' then
@@ -548,7 +568,6 @@ RegisterNetEvent('zf-apartments:sell', function(apartmentId)
 
         notify(src, ('Apartment sold. Refunded $%d'):format(refund), 'success')
 
-        -- if inside, kick them out safely
         local sess = sessionBySrc[src]
         if sess and sess.apartmentId == apartmentId then
             cleanupSession(src)

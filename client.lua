@@ -157,9 +157,7 @@ local function getNearbyPlayers(maxDistance)
 end
 
 -- ------------------------------------------------------------
--- Invite flow:
--- 1) ox_lib context menu lists nearby players
--- 2) optional input dialog lets you type a server id manually
+-- Invite flow
 -- ------------------------------------------------------------
 local function showInvitePicker(apartmentId)
     if not (Config.Management and Config.Management.allowInvite) then
@@ -204,20 +202,13 @@ local function showInvitePicker(apartmentId)
         }
     end
 
-    -- manual invite by server id
     options[#options + 1] = {
         title = 'Invite by Server ID',
         description = 'Type an ID manually (useful if name list is empty)',
         icon = 'keyboard',
         onSelect = function()
             local input = lib.inputDialog('Invite by Server ID', {
-                {
-                    type = 'number',
-                    label = 'Server ID',
-                    description = 'Enter the player server id',
-                    required = true,
-                    min = 1
-                }
+                { type = 'number', label = 'Server ID', description = 'Enter the player server id', required = true, min = 1 }
             })
 
             if not input or not input[1] then return end
@@ -237,7 +228,7 @@ local function showInvitePicker(apartmentId)
 end
 
 -- ------------------------------------------------------------
--- Management menu (uses invite picker)
+-- Management menu
 -- ------------------------------------------------------------
 local function openManagementMenu(apartmentId)
     if not (Config.Management and Config.Management.enabled) then
@@ -319,7 +310,6 @@ local function buildEntranceTargets(apartments)
             end
         }
 
-        -- management at entrance (owned only)
         if Config.Management and Config.Management.enabled and apt.ownedByMe then
             options[#options + 1] = {
                 label = 'Manage Apartment',
@@ -406,7 +396,6 @@ RegisterNetEvent('zf-apartments:entered', function(apartmentId, interior, _bucke
 
     clearZones(interiorZones)
 
-    -- Exit
     interiorZones[#interiorZones + 1] = ox_target:addBoxZone({
         coords = currentInterior.exit,
         size = vec3(1.4, 1.4, 2.0),
@@ -424,7 +413,6 @@ RegisterNetEvent('zf-apartments:entered', function(apartmentId, interior, _bucke
         }
     })
 
-    -- Management ON EXIT COORDS (same spot) ✅
     if Config.Management and Config.Management.enabled then
         interiorZones[#interiorZones + 1] = ox_target:addBoxZone({
             coords = currentInterior.exit,
@@ -444,7 +432,6 @@ RegisterNetEvent('zf-apartments:entered', function(apartmentId, interior, _bucke
         })
     end
 
-    -- Stash
     interiorZones[#interiorZones + 1] = ox_target:addBoxZone({
         coords = currentInterior.stash,
         size = vec3(1.4, 1.4, 2.0),
@@ -482,9 +469,27 @@ RegisterNetEvent('zf-apartments:openStash', function(stashId, owner)
     ox_inventory:openInventory('stash', { id = stashId, owner = owner })
 end)
 
+-- initial request
 CreateThread(function()
     Wait(1500)
     requestData()
+end)
+
+-- EXTRA SAFETY: if client resource restarts, re-request
+AddEventHandler('onClientResourceStart', function(res)
+    if res ~= GetCurrentResourceName() then return end
+    CreateThread(function()
+        Wait(1500)
+        requestData()
+    end)
+end)
+
+-- EXTRA SAFETY: after spawn
+AddEventHandler('playerSpawned', function()
+    CreateThread(function()
+        Wait(1500)
+        requestData()
+    end)
 end)
 
 AddEventHandler('onResourceStop', function(res)
